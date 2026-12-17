@@ -13,13 +13,16 @@
 на какие инструменты.
 
 Что проверяет:
-  1. собирает все объявленные инструменты — строки таблицы раздела «## Tools»
-     реестра хозяина (`alula-machines/registry.md`; столбцы — раздел 7 спецификации Алулы);
+  1. собирает все объявленные инструменты — объявления блока `alula` раздела
+     «## Tools» реестра хозяина (`alula-machines/registry.md`; реестр версии 2 —
+     объявления кодом Новы, раздел 7 спецификации Алулы; строки «читает» и «пишет» —
+     таблица раздела «Tool metadata»); таблицы реестра версии 1 страж не читает —
+     их не читает и загрузчик `parse_registry_table`;
   2. инструмент из списка универсальных (UNIVERSAL_TOOLS ниже) — зелёный;
-     иначе он предметный и зелёная только с непустой причиной: из столбца `reason`
-     таблицы «Tools» или из отдельной таблицы раздела «## Reasons» (заголовок
-     `| tool | reason |`; столбец в таблице «Tools» не бывает — загрузчик реестра
-     `parse_registry_table` читает строку инструмента ровно из шести ячеек, задача 110);
+     иначе он предметный и зелёный только с непустой причиной из отдельной таблицы
+     `| tool | reason |` реестра (строки таблицы стоят цитатой `>`: загрузчик реестра
+     читает только заголовок, блоки объявлений и таблицу метаданных; столбца причины
+     среди объявлений не бывает, задача 110);
      пустая ячейка и `—` — причины нет;
   3. красный на каждый предметный инструмент без записанной причины: имя инструмента и причина
      находки; красный и тогда, когда записанная причина сама называет другие инструменты
@@ -40,7 +43,8 @@ AL-113). Расширение 2026-11-06 — слово владельца (пл
 Запуск: из корня репозитория `python doc/tasks/103-strazh-universalnosti-vneshnih-funkciy/check_host_universality.py`
 (`--registry <путь>` — другой реестр; `--package-registry <путь>` или переменная среды
 `ALULA_PACKAGE_REGISTRY` — реестр пакета языка для сверки связи (задача 119, М-1 эпика 118:
-канонический источник 13 универсальных строк — реестр пакета; сверка построчная и байт-в-байт,
+канонический источник 13 универсальных строк — реестр пакета; сверка объявлений и строк
+«читает»/«пишет» байт-в-байт,
 утечка ядра-4 в пакет — красный); без пути проверка связи пропускается с явным сообщением —
 методика чужих путей не хранит; `--selftest` — самопроверка); код возврата 1 при находках.
 """
@@ -74,8 +78,10 @@ UNIVERSAL_TOOLS = frozenset({
 })
 
 DEFAULT_REGISTRY = os.path.join("alula-machines", "registry.md")
-REASON_COLUMN = "reason"
-REASONS_SECTION = "## Reasons"
+TOOLS_SECTION = "## Tools"
+METADATA_SECTION = "## Tool metadata"
+DECL_BLOCK = re.compile(r"^```alula[ \t]*\n(.*?)^```[ \t]*$", re.M | re.S)
+DECL_NAME = re.compile(r"([A-Za-z_][A-Za-z_0-9]*)\s*\(")
 EMPTY_CELL = "—"
 
 REASON_MISSING = "предметный инструмент без записанной причины нераскладываемости"
@@ -89,8 +95,8 @@ TRUSTED_CORE = frozenset({
     "release_lock",
 })
 
-# Колонки строки инструмента для сверки связи (шесть ячеек, раздел 7 спецификации Алулы).
-LINK_COLUMNS = ("name", "parameters", "result", "class", "reads", "writes")
+# Что сравнивается в сверке связи: объявление и строки «читает»/«пишет» (раздел 7 спецификации Алулы).
+LINK_COLUMNS = ("signature", "reads", "writes")
 
 
 class Finding(object):
@@ -114,51 +120,82 @@ def split_row(line):
     return [c.strip().replace("\\|", "|") for c in cells]
 
 
-def parse_tools(text):
-    """Строки таблицы «## Tools»: список словарей {имя столбца: ячейка}.
+def section(text, heading):
+    """Текст раздела реестра от заголовка до следующего `## `; нет раздела — None."""
+    m = re.search(r"^" + re.escape(heading) + r"[ \t]*\n(.*?)(?=^## |\Z)", text, re.M | re.S)
+    return m.group(1) if m else None
+
+
+def parse_metadata(text):
+    """Таблица раздела «Tool metadata»: {имя инструмента: [читает, пишет]}.
 
     Без раздела или таблицы — ValueError: страж не работает молча.
     """
-    m = re.search(r"^## Tools\s*\n(.*?)(?=^## |\Z)", text, re.M | re.S)
-    if not m:
-        raise ValueError("в реестре нет раздела «## Tools»")
-    rows = [ln for ln in m.group(1).splitlines() if ln.strip().startswith("|")]
-    if len(rows) < 2:
-        raise ValueError("в разделе «## Tools» нет таблицы")
-    header = split_row(rows[0])
-    if "name" not in header:
-        raise ValueError("в таблице «Tools» нет столбца «name»")
+    body = section(text, METADATA_SECTION)
+    if body is None:
+        raise ValueError("в реестре нет раздела «Tool metadata»")
+    rows = [ln for ln in body.splitlines() if ln.strip().startswith("|")]
+    if len(rows) < 2 or split_row(rows[0]) != ["name", "reads", "writes"]:
+        raise ValueError("в разделе «Tool metadata» нет таблицы «name | reads | writes»")
     if not re.match(r"^:?-+:?$", split_row(rows[1])[0].replace(" ", "")):
-        raise ValueError("вторая строка таблицы «Tools» — не разделитель")
-    out = []
+        raise ValueError("вторая строка таблицы «Tool metadata» — не разделитель")
+    out = {}
     for ln in rows[2:]:
         cells = split_row(ln)
-        if len(cells) < len(header):
-            cells = cells + [""] * (len(header) - len(cells))
-        out.append(dict(zip(header, cells)))
+        if len(cells) != 3:
+            raise ValueError("строка метаданных не из трёх ячеек: {0}".format(ln))
+        out[cells[0]] = [cells[1], cells[2]]
+    return out
+
+
+def parse_tools(text):
+    """Объявления раздела «## Tools» (реестр версии 2): список словарей
+    {name, signature, reads, writes}.
+
+    Объявление — строка блока `alula`; строки «читает» и «пишет» — таблица раздела
+    «Tool metadata». Без раздела, блока или таблицы — ValueError: страж не работает молча.
+    """
+    body = section(text, TOOLS_SECTION)
+    if body is None:
+        raise ValueError("в реестре нет раздела «## Tools»")
+    decls = [ln.strip() for block in DECL_BLOCK.findall(body)
+             for ln in block.splitlines() if ln.strip()]
+    if not decls:
+        raise ValueError("в разделе «## Tools» нет блока объявлений")
+    metadata = parse_metadata(text)
+    out = []
+    for decl in decls:
+        m = DECL_NAME.match(decl)
+        if not m:
+            raise ValueError("в разделе «## Tools» строка без имени инструмента: {0}".format(decl))
+        cells = metadata.get(m.group(1))
+        if cells is None:
+            raise ValueError("в разделе «Tool metadata» нет строки инструмента {0}".format(m.group(1)))
+        out.append({"name": m.group(1), "signature": decl,
+                    "reads": cells[0], "writes": cells[1]})
     return out
 
 
 def parse_reasons(text):
-    """Таблица раздела «## Reasons»: {имя инструмента: причина}.
+    """Таблица причин реестра: {имя инструмента: причина}.
 
-    Отдельная таблица — потому что строка инструмента читается загрузчиком реестра
-    ровно из шести ячеек и седьмого столбца в «Tools» не бывает (задача 110).
-    Заголовок таблицы — с первой ячейкой «tool» (не «name»: иначе это таблица
-    инструментов). Раздела или таблицы нет — пустой словарь: причины необязательны.
+    Отдельная таблица `| tool | reason |`, строки стоят цитатой (`>`): загрузчик
+    реестра читает только заголовок, блоки объявлений и таблицу метаданных, столбца
+    причины среди объявлений не бывает (задача 110). Заголовок таблицы — с первой
+    ячейкой «tool» (не «name»: иначе это таблица инструментов). Таблицы нет — пустой
+    словарь: причины необязательны для стража, предметный инструмент без причины — красный.
     """
-    m = re.search(r"^## Reasons\s*\n(.*?)(?=^## |\Z)", text, re.M | re.S)
-    if not m:
-        return {}
-    rows = [ln for ln in m.group(1).splitlines() if ln.strip().startswith("|")]
-    if len(rows) < 2:
-        return {}
-    header = split_row(rows[0])
-    if len(header) < 2 or header[1] != REASON_COLUMN:
-        raise ValueError("в таблице «## Reasons» второй столбец — «reason»")
+    rows = None
+    for ln in text.splitlines():
+        if not ln.startswith(">"):
+            continue
+        cells = split_row(ln[1:])
+        if cells == ["tool", "reason"]:
+            rows = []
+        elif rows is not None and cells and cells[0]:
+            rows.append(cells)
     out = {}
-    for ln in rows[2:]:
-        cells = split_row(ln)
+    for cells in rows or []:
         if len(cells) < 2:
             continue
         out[cells[0].strip("`")] = cells[1]
@@ -189,9 +226,7 @@ def check_registry(text):
         if name in UNIVERSAL_TOOLS:
             universal += 1
             continue
-        reason = row.get(REASON_COLUMN, "").strip()
-        if not reason or reason == EMPTY_CELL:
-            reason = reasons.get(name, "").strip()
+        reason = reasons.get(name, "").strip()
         if not reason or reason == EMPTY_CELL:
             findings.append(Finding(name, REASON_MISSING))
             continue
@@ -213,8 +248,8 @@ def check_registry(text):
 
 
 def check_package_link(meth_text, pkg_text):
-    """Сверка связи реестров (задача 119, М-1): 13 универсальных строк методики равны
-    строкам реестра пакета байт-в-байт; ядро-4 в пакете отсутствует.
+    """Сверка связи реестров (задача 119, М-1): объявления и строки «читает»/«пишет»
+    13 универсальных инструментов методики равны реестру пакета байт-в-байт; ядро-4 в пакете отсутствует.
 
     Возвращает находки (список Finding); пустой список — зелёный.
     """
@@ -263,52 +298,43 @@ def selftest(out):
 
     expect("список универсальных инструментов не пуст", len(UNIVERSAL_TOOLS) > 0)
 
-    table_universal = (
-        "## Tools\n\n| name | parameters | result | class | reads | writes |\n"
-        "|---|---|---|---|---|---|\n| read_file | path: text | text | volatile | — | — |\n")
+    def registry(decls, metadata, reasons=""):
+        return ("# Реестр\n\nregistry_version: 2\nalula_version: 0.34\nlanguage: en\n\n"
+                "## Tools\n\n```alula\n" + "\n".join(decls) + "\n```\n\n"
+                "## Tool metadata\n\n| name | reads | writes |\n|---|---|---|\n"
+                + metadata + ("> | tool | reason |\n> |---|---|\n" + reasons if reasons else ""))
+
+    read_file = "read_file(path str) volatile -> str"
+    verify = "verify_owner_route_decision(task_dir str) volatile -> str"
+    stop = "stop_agent_group() acting -> nothing"
+    reason = "решение владельца не раскладывается на инструменты без потери доверия"
+    quoted = "> | verify_owner_route_decision | " + reason + " |\n"
+
+    table_universal = registry([read_file], "| read_file | — | — |\n")
     counts, findings = check_registry(table_universal)
     expect("универсальный инструмент зелёный", counts["total"] == 1 and not findings)
 
-    table_reason = (
-        "## Tools\n\n| name | parameters | result | class | reads | writes | reason |\n"
-        "|---|---|---|---|---|---|---|\n"
-        "| verify_owner_route_decision | task_dir: text | text | volatile | — | — | решение владельца не раскладывается на инструменты без потери доверия |\n")
+    table_reason = registry([verify], "| verify_owner_route_decision | — | — |\n", quoted)
     counts, findings = check_registry(table_reason)
-    expect("предметная с записанной причиной зелёная", counts["justified"] == 1 and not findings)
+    expect("предметная с причиной из таблицы причин зелёная", counts["justified"] == 1 and not findings)
 
-    table_reasons_section = (
-        table_reason +
-        "## Reasons\n\n| tool | reason |\n|---|---|\n"
-        "| verify_owner_route_decision | решение владельца не раскладывается на инструменты без потери доверия |\n")
-    counts, findings = check_registry(table_reasons_section)
-    expect("причина из отдельной таблицы «## Reasons» зелёная",
-           counts["justified"] == 1 and not findings)
-
-    table_bare = table_universal.replace(
-        "| read_file | path: text | text | volatile | — | — |",
-        "| stop_agent_group | — | — | acting | — | — |")
+    table_bare = registry([stop], "| stop_agent_group | — | — |\n")
     counts, findings = check_registry(table_bare)
     expect(
         "предметная без причины красная с именем и причиной",
         len(findings) == 1 and findings[0].name == "stop_agent_group"
         and findings[0].reason == REASON_MISSING)
 
-    table_dash = table_reason.replace(
-        "решение владельца не раскладывается на инструменты без потери доверия", EMPTY_CELL)
+    table_dash = registry([stop], "| stop_agent_group | — | — |\n",
+                           "> | tool | reason |\n> |---|---|\n> | stop_agent_group | — |\n")
     counts, findings = check_registry(table_dash)
     expect("причина «—» — причины нет", len(findings) == 1)
 
-    table_bare_with_reasons = (
-        table_bare +
-        "## Reasons\n\n| tool | reason |\n|---|---|\n| stop_agent_group | — |\n")
-    counts, findings = check_registry(table_bare_with_reasons)
-    expect("причина «—» в таблице «## Reasons» — причины нет", len(findings) == 1)
-
-    table_decomposed = (
-        "## Tools\n\n| name | parameters | result | class | reads | writes | reason |\n"
-        "|---|---|---|---|---|---|---|\n"
-        "| read_file | path: text | text | volatile | — | — | — |\n"
-        "| proposal_with_fingerprint | — | text | volatile | — | — | читает файл read_file и считает отпечаток |\n")
+    table_decomposed = registry(
+        [read_file, "proposal_with_fingerprint() volatile -> str"],
+        "| read_file | — | — |\n| proposal_with_fingerprint | — | — |\n",
+        "> | tool | reason |\n> |---|---|\n"
+        "> | proposal_with_fingerprint | читает файл read_file и считает отпечаток |\n")
     counts, findings = check_registry(table_decomposed)
     expect(
         "причина, называющая другой инструмент, — красный с перечнем инструментов",
@@ -316,42 +342,57 @@ def selftest(out):
         and "read_file" in findings[0].reason)
 
     link_rows = [
-        "| read_file | path: text | text | volatile | — | — |",
-        "| write_file | path: text; content: text | — | acting | — | objects: the file |",
-        "| move_file | from: text; to: text | — | acting | — | objects: the moved file |",
-        "| delete_file | path: text | — | acting | — | objects: the deleted file |",
-        "| file_exists | path: text | bool | volatile | objects: the file | — |",
-        "| list_dir | path: text | []text | volatile | objects: the folder | — |",
-        "| start_process | command: text; dir: text; log_path: text | int>=1 | acting | — | objects: the process and its log |",
-        "| stop_process | pid: int>=1 | — | acting | — | objects: the process |",
-        "| process_running | pid: int>=1 | bool | volatile | objects: the process | — |",
-        "| run_command | command: text; dir: text | ExecResult | acting | — | — |",
-        "| acquire_lock | path: text; token: text | bool | acting | — | objects: the lock |",
-        "| parse_agent | instruction: text; input: text | text | volatile | service: the cheap agent | — |",
-        "| sha256 | text: text | text | pure | — | — |",
+        "read_file(path str) volatile -> str",
+        "write_file(path str, content str) acting -> nothing",
+        "move_file(from str, to str) acting -> nothing",
+        "delete_file(path str) acting -> nothing",
+        "file_exists(path str) volatile -> bool",
+        "list_dir(path str) volatile -> []str",
+        "start_process(command str, dir str, log_path str) acting -> int>=1",
+        "stop_process(pid int>=1) acting -> nothing",
+        "process_running(pid int>=1) volatile -> bool",
+        "run_command(command str, dir str) acting -> ExecResult",
+        "acquire_lock(path str, token str) acting -> bool",
+        "parse_agent(instruction str, input str) volatile -> str",
+        "sha256(text str) -> str",
     ]
-    link_meth = (
-        "## Tools\n\n| name | parameters | result | class | reads | writes |\n"
-        "|---|---|---|---|---|---|\n" + "\n".join(link_rows) + "\n")
+    link_meta = [
+        "read_file | — | —",
+        "write_file | — | objects: the file",
+        "move_file | — | objects: the moved file",
+        "delete_file | — | objects: the deleted file",
+        "file_exists | objects: the file | —",
+        "list_dir | objects: the folder | —",
+        "start_process | — | objects: the process and its log",
+        "stop_process | — | objects: the process",
+        "process_running | objects: the process | —",
+        "run_command | — | —",
+        "acquire_lock | — | objects: the lock",
+        "parse_agent | service: the cheap agent | —",
+        "sha256 | — | —",
+    ]
+
+    def link_registry(decls=link_rows, meta=link_meta):
+        return registry(decls, "".join("| " + m + " |\n" for m in meta))
+
+    link_meth = link_registry()
     findings = check_package_link(link_meth, link_meth)
     expect("сверка связи: одинаковые 13 строк зелёные", not findings)
 
     findings = check_package_link(
         link_meth,
-        link_meth.replace(
-            "| read_file | path: text | text | volatile | — | — |",
-            "| read_file | path: text | text | volatile | objects: the file | — |"))
+        link_registry(meta=["read_file | objects: the file | —"] + link_meta[1:]))
     expect(
         "сверка связи: расхождение ячейки красное с именем и колонкой",
         len(findings) == 1 and findings[0].name == "read_file"
         and "reads" in findings[0].reason)
 
-    findings = check_package_link(link_meth, link_meth.replace(
-        "| sha256 | text: text | text | pure | — | — |\n", ""))
+    findings = check_package_link(link_meth, link_registry(link_rows[:-1], link_meta[:-1]))
     expect("сверка связи: отсутствие строки в пакете красное",
            len(findings) == 1 and findings[0].name == "sha256")
 
-    core_leak = link_meth + "| verify_token | task_dir: text; token: text | ?Opening | volatile | objects: trusted token openings | — |\n"
+    core_leak = link_registry(link_rows + ["verify_token(task_dir str, token str) volatile -> ?Opening"],
+                               link_meta + ["verify_token | objects: trusted token openings | —"])
     findings = check_package_link(link_meth, core_leak)
     expect("сверка связи: утечка ядра-4 в пакет красная",
            len(findings) == 1 and findings[0].name == "verify_token")
